@@ -33,10 +33,8 @@ ParseResult read_and_parse_request(int client_fd)
     std::string raw_buffer;
     char chunk[1024];
 
-    struct sockaddr_storage addr;
-    socklen_t len = sizeof(addr);
-
     size_t header_end = -1;
+
     while (true)
     {
         if (raw_buffer.size() >= MAX_HEADER_BYTES)
@@ -151,5 +149,20 @@ ParseResult read_and_parse_request(int client_fd)
 
 std::string build_error_response(int status_code, const std::string &status_text, const std::string &message)
 {
+    // Build a small HTML body first so we can measure its exact length
+    std::string body =
+        "<!DOCTYPE html><html><body><h1>" +
+        std::to_string(status_code) + " " + status_text +
+        "</h1><p>" + message + "</p></body></html>";
 
+    // Build the HTTP/1.1 status line + headers + blank line + body
+    std::ostringstream response;
+    response << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
+             << "Content-Type: text/html; charset=utf-8\r\n"
+             << "Content-Length: " << body.size() << "\r\n"
+             << "Connection: close\r\n"
+             << "\r\n"
+             << body;
+
+    return response.str();
 }

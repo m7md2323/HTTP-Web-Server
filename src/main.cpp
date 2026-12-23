@@ -13,16 +13,9 @@
 #include <sys/time.h>
 #include "socket_guard.hpp"
 #include "http_parser.hpp"
+#include "logger.hpp"
 
 using namespace std;
-
-mutex mtx;
-
-void log_event(const std::string &tag, const std::string &detail)
-{
-    lock_guard<mutex> lock(mtx);
-    cout << '[' << tag << "] " << detail << '\n';
-}
 
 void set_socket_timeouts(int fd, int seconds)
 {    
@@ -75,7 +68,7 @@ void handle_client(SocketGuard client_sock, std::string client_ip, uint16_t clie
 
 }
 
-//Main Server Entry Point (Receptionist Loop)
+//Main Server Entry Point
 int main(int argc, char *argv[])
 {
     // TODO: Ignore SIGPIPE using std::signal(SIGPIPE, SIG_IGN)
