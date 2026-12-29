@@ -1,13 +1,16 @@
-// TODO: Docs will be added later!!
+// HTTP/1.1 request parser and route classifier (Local / HTTP Proxy / HTTPS Tunnel)
 #include "http_parser.hpp"
 #include <sys/socket.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <sstream>
 #include <string_view>
 
-const int MAX_HEADER_BYTES = 16384;
-// Helpers
+// Cap header size at 16 KB to protect against oversized or malformed requests
+constexpr std::size_t MAX_HEADER_BYTES = 16384;
+
+// Removes leading and trailing whitespace/newlines from a header token
 std::string trim(const std::string &s)
 {
     std::size_t start = s.find_first_not_of(" \t\r\n");
@@ -19,6 +22,7 @@ std::string trim(const std::string &s)
     return s.substr(start, end - start + 1);
 }
 
+// Converts a string to lowercase for case-insensitive header lookup
 std::string to_lower(std::string s)
 {
     std::transform(s.begin(), s.end(), s.begin(),
@@ -27,25 +31,35 @@ std::string to_lower(std::string s)
     return s;
 }
 
+// Reads from the client socket until "\r\n\r\n", parses the request line/headers, and assigns a route
 ParseResult read_and_parse_request(int client_fd)
 {
     HttpRequest req;
     std::string raw_buffer;
     char chunk[1024];
 
-    size_t header_end = -1;
+    std::size_t header_end = std::string::npos;
 
+    // Accumulate incoming bytes until the end-of-headers marker arrives
     while (true)
     {
         if (raw_buffer.size() >= MAX_HEADER_BYTES)
         {
             return {ParseStatus::BAD_REQUEST, {}};
         }
-        int bytes_read = recv(client_fd, chunk, sizeof(chunk), 0);
+        ssize_t bytes_read = ::recv(client_fd, chunk, sizeof(chunk), 0);
 
-        if (bytes_read <= 0)
+        if (bytes_read < 0)
         {
-            return {ParseStatus::BAD_REQUEST, {}};
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return {raw_buffer.empty() ? ParseStatus::CLOSED : ParseStatus::BAD_REQUEST, {}};
+        }
+        if (bytes_read == 0)
+        {
+            return {raw_buffer.empty() ? ParseStatus::CLOSED : ParseStatus::BAD_REQUEST, {}};
         }
 
         raw_buffer.append(chunk, static_cast<std::size_t>(bytes_read));
@@ -55,11 +69,12 @@ ParseResult read_and_parse_request(int client_fd)
             break;
         }
     }
-    if (header_end == std::string::npos || header_end == -1)
+    if (header_end == std::string::npos)
     {
         return {ParseStatus::BAD_REQUEST, {}};
     }
 
+    // Parse the request line: "<METHOD> <URI> <HTTP/1.x>"
     std::string header_block = raw_buffer.substr(0, header_end);
     std::istringstream stream(header_block);
 
@@ -87,6 +102,7 @@ ParseResult read_and_parse_request(int client_fd)
         return {ParseStatus::BAD_REQUEST, {}};
     }
 
+    // Parse each "Key: Value" header line into the lowercased header map
     std::string line;
     while (std::getline(stream, line))
     {
@@ -116,11 +132,13 @@ ParseResult read_and_parse_request(int client_fd)
 
         req.headers[key] = value;
     }
-    if (req.method != "GET" && req.method != "CONNECT")
+    // Allow only GET, HEAD, and CONNECT; reject other methods with 405
+    if (req.method != "GET" && req.method != "HEAD" && req.method != "CONNECT")
     {
         return {ParseStatus::METHOD_NOT_ALLOWED, req};
     }
 
+    // Route based on method and URI format (relative path vs. full http:// URL vs. host:port)
     if (req.method == "CONNECT")
     {
         if (req.uri.empty() || req.uri[0] == '/')
@@ -129,16 +147,14 @@ ParseResult read_and_parse_request(int client_fd)
         }
         req.route = RouteType::HTTPS_TUNNEL;
     }
-    else if (req.method == "GET" && !req.uri.empty() && req.uri[0] == '/')
+    else if ((req.method == "GET" || req.method == "HEAD") && !req.uri.empty() && req.uri[0] == '/')
     {
         req.route = RouteType::LOCAL_ORIGIN;
     }
-
-    else if (req.method == "GET" && req.uri.rfind("http://", 0) == 0)
+    else if ((req.method == "GET" || req.method == "HEAD") && req.uri.rfind("http://", 0) == 0)
     {
         req.route = RouteType::HTTP_PROXY;
     }
-
     else
     {
         return {ParseStatus::BAD_REQUEST, {}};

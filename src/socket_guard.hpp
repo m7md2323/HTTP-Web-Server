@@ -1,17 +1,12 @@
-// ============================================================
-// HELPER: RAII Socket Wrapper (src/socket_guard.hpp)
-// ============================================================
-
-// socket_guard main goal to protect 
-// the process of creating socketes, copying them or moving the ownership.
-// Also it manages the case where send system call does not send all the data,
-//  so we have send_all method that makes sure everything is sent or report an error if exists.
+// RAII wrapper that owns a TCP socket fd, closes it automatically on scope exit,
+// and provides a safe send_all() helper for partial TCP writes.
 #pragma once
 
-// Includes you will need:
+#include <cerrno>
 #include <cstddef>
-#include <string_view>   
-#include <sys/socket.h> 
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <utility>
 
@@ -64,15 +59,40 @@ public:
         fd_ = new_fd;
     }
 
+    // Set send/receive timeouts on the socket (0 disables timeout)
+    void set_timeout(int seconds) const noexcept
+    {
+        if (fd_ < 0)
+        {
+            return;
+        }
+        timeval tv{};
+        tv.tv_sec = seconds;
+        tv.tv_usec = 0;
+        setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+
     // Safe Full-Buffer Sending
-    bool send_all(const char *data, std::size_t length) const{
-        int total_sent = 0;
-        while(total_sent!=length){
-            int send_res = send(fd_, data + total_sent, length - total_sent,0);
-            if (send_res <= 0){
+    bool send_all(const char *data, std::size_t length) const
+    {
+        std::size_t total_sent = 0;
+        while (total_sent < length)
+        {
+            ssize_t send_res = ::send(fd_, data + total_sent, length - total_sent, 0);
+            if (send_res < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
                 return false;
             }
-            total_sent += send_res;
+            if (send_res == 0)
+            {
+                return false;
+            }
+            total_sent += static_cast<std::size_t>(send_res);
         }
         return true;
     }
